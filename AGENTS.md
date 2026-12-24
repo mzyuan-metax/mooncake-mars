@@ -13,14 +13,16 @@
   setuptools/PEP 440 规范化后实测形态：
   `mooncake_transfer_engine-0.3.12+mooncake.transfer.engine0.3.12.hpcc3.10.2.6-cp312-cp312-manylinux_2_35_x86_64.whl`
   （`pip install` + `pip show` 实测可解析、回读一致）。
-- **目标栈**：Mars HTHPCC（hpcc），GPU 架构 `htcore`（X201=htcore1000 / X203=htcore1500
-  世代 Mars GPU）。传输引擎核心为主机侧 C++（g++ 直编），GPU 内存语义经 cu-bridge 的
+- **目标栈**：Mars HTHPCC（hpcc），GPU 架构 `htcore`（htcore1000/1500 世代 Mars GPU）。
+  传输引擎核心为主机侧 C++（g++ 直编），GPU 内存语义经 cu-bridge 的
   CUDA 兼容运行时路径。
 - **迁移概要**：上游源码直移 + 构建系统适配（依赖前缀、选项门控），**非符号重写**。
   上游可选的第三方 GPU 厂商专用传输/分配器后端（与该厂商 SDK 绑定、Mars 平台不适用）
   已移除；Mars 移植走 CUDA 兼容运行时路径（cu-bridge）。EP/PG 组件（独立组件）排除。
   详见 §2 路线决策与 §7 已知限制。
-- **分支**：`main`（基线）+ `v0.3.12`（版本分支，与上游 tag 同名）。
+- **分支**：`main`（基线）+ `0.3.12`（版本分支；与上游 tag `v0.3.12` 对应的
+  存量分支名，不重命名不回填——§1A）。两分支树等价（同提交 `1cdcbf4`，
+  §6.2 证据）。
 
 ## 2. 迁移规则与工具 + 路线决策（记录在案）
 
@@ -169,17 +171,46 @@ wheel 打包：将 `engine*.so`→`mooncake/engine.so`、`libasio.so`→`mooncak
 - ✅ **构建**：transfer engine 核心 + TCP 后端 + `engine` pybind 模块在 Mars 真卡机构建
   通过（g++ 主机侧；USE_TCP=ON，存储/EP/奇异后端门控关闭）。
 - ✅ **导入/实例化**：`from mooncake.engine import TransferEngine` + 实例化通过（隔离
-  venv `~/venv-mooncake` 安装 wheel 后）。
+  venv `~/venv-mooncake` 安装 wheel 后；依赖前缀 lib 须在 LD_LIBRARY_PATH）。
 - ✅ **TCP 数据一致性（参考语义 = 传输正确性）**：双引擎（target + initiator）回环，
   元数据 P2PHANDSHAKE：
   - 随机尺寸 sync write/read 循环（200 轮，16B–4KB）字节级一致，0 mismatch；
   - 批量 sync write/read（64 buffer）字节级一致；
-  - 大块传输 1 MiB / 8 MiB write+read 字节级一致，TCP 回环写吞吐 ~6.3 / ~12.0 Gbps。
+  - 大块传输 1 MiB / 8 MiB write+read 字节级一致（2026-12-24 复测吞吐
+    1/8 MiB 写 3.8–12.8 Gbps，见 `mars/PERF.md`）。
   - 结论：`VERIFY_TCP_PASS`。
-- ✅ **wheel**：`pip install --no-deps` 实测可解析，`pip show` 版本回读一致。
+- ✅ **wheel**：`pip install --no-deps` 实测可解析，`pip show` 版本回读一致；
+  2026-12-24 按 HEAD 重建重装（构建树 vs 已装 wheel 哈希比对触发重建，
+  `REBUILD_WHEEL_DONE` + 导入/版本回读核验）。
+- ✅ **功能测试闭环（2026-12-24，`mars/tests/run_all.sh`）**：43 项 0 失败
+  （34 PASS + 9 INFO 探针；提交前复跑核验可复现）→ `FUNCTIONAL_TESTS_PASS`：
+  - API 面：30 个交付绑定方法全部验证（含异步/状态/探测/句柄）；
+  - 传输链路：随机/批量/大块/双向/异步完成/开关循环字节级一致；
+  - 后端选择：tcp 可用；rdma 参数不强制（无 HCA→自动 TCP）；厂商分配器协议
+    优雅回退；MC_FORCE_TCP 可用；
+  - 包级面：BufferPool=None（store 门控）；EP/PG absent；mooncake_config 可用；
+  - CLI 面：topology_dump + http_metadata_server 实测通过；其余 4 入口文档化缺口。
 - **双轨验证说明**：轨 1（vs 参考）= 传输语义正确性（数据一致性）——通过（上）。轨 2
   （vs 厂商 oracle）——厂商 wheel 不可得（§2.1 三查），**替代轨如实标注**：以上游
   transfer engine 自身传输语义（write/read 往返数据一致性）为参考基准。
+
+### 6.1 测试覆盖明细（§5A 四态）
+
+| 类别 | 清单 | 结论 |
+|---|---|---|
+| 函数 API | `mars/reports/api-coverage.md` | 31/34 支持，覆盖率 91.2%；初判不支持 3 项（`*_on_cuda`，KI-5 定界）；不支持 3 项（组件排除面） |
+| 命令行参数 | `mars/reports/cli-coverage.md` | 2/6 支持，覆盖率 33.3%（4 项打包/组件缺口，原因具体） |
+
+- 复现入口：`bash mars/tests/run_all.sh`（用法 `mars/docs/test-usage.md`）；
+  原始日志 `mars/reports/functional-test-*.log`。
+- 算子/服务 API/Web 界面类别不涉及（传输库），不列。
+- 逐项 API 契约：`mars/docs/api-surface.md`；已知问题：`mars/docs/KNOWN-ISSUES.md`。
+
+### 6.2 分支等价证据（2026-12-24）
+
+`git fetch` 后 `git diff --stat main origin/0.3.12` 为空——两分支指向同一提交
+`1cdcbf4`，树逐字节一致 → **「树等价，0.3.12 由 main 测试覆盖」**。功能测试在
+main 工作树执行，结论覆盖两分支（证据同步 `mars/docs/UPSTREAM-TRACK.md`）。
 
 ## 7. 已知限制 / 边界
 
@@ -191,6 +222,12 @@ wheel 打包：将 `engine*.so`→`mooncake/engine.so`、`libasio.so`→`mooncak
   cuMEM VMM 分配器（兼容层 libcudart 无 cuMemCreate/cuMemMap，实测 0 符号）、
   NVLink/MNNVL（无 NVLink）均架构性不适用 Mars。GPU 张量传输如需支持，须主机侧暂存
   （设备内存 → pinned 主机缓冲 → TCP）——未来适配方向，非当前验证范围。
+- **`*_on_cuda` 流式传输 API = 初判不支持（KI-5 定界）**：交付构建 USE_CUDA off
+  不暴露该 4 个 API；USE_CUDA=ON 经 cu-bridge 可配置（libsymbol_cu.so 导出 291 个
+  cuda* 符号；需构建标志适配 + mlx5 存根），但编译止步于设备传输组件
+  （`p2p_device_transport.cpp` 的 CUmem*/export_handle 等驱动 API 与 cu-bridge 头
+  命名不一致）——该组件 Mars 架构性排除且上游无门控可剔除。支持方向与证据链见
+  `mars/docs/KNOWN-ISSUES.md` KI-5。
 - **跨 GPU 信令 = 平台级约束**：设备侧跨 GPU 自旋信令不可行；跨 GPU 协同须主机侧编排
   （与 deep-ep 实证一致）。transfer engine 跨节点传输经主机侧网络，不依赖设备侧自旋。
 - **NVMe-oF / 其他厂商后端**：NVIDIA cuFile 专有；其余厂商加速后端非 Mars 目标——排除。
@@ -205,6 +242,7 @@ wheel 打包：将 `engine*.so`→`mooncake/engine.so`、`libasio.so`→`mooncak
 ## 8. 相关技能
 
 - `mars-hpcc-offline-build`（离线真卡构建 + 厂商 wheel 取证 + A-lite 路线决策树）
-- `mars-hpcc-github`（发布规范：README 七节 / AGENTS 八节 / 禁串审计 / mars 版本命名）
+- `mars-hpcc-github`（发布规范：README 十节 / AGENTS 八节 / 禁串审计 / mars 版本命名 /
+  mars 目录与四态测试报告规范）
 - `mars-hpcc-convert`（第三方 GPU 栈→hpcc 符号转换 CLI；本包未用到批量转换，仅参考）
 - `mars-hpcc-deep-ep`（跨 GPU IPC 平台级约束实证参照）
